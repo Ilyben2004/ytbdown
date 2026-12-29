@@ -130,8 +130,9 @@ ARGS=(
     --js-runtimes deno
     --remote-components ejs:github
     -f "bv*+ba/b"
-    -S "res:1080,ext:mp4:m4a"
+    -S "res:1080,proto:https,ext:mp4:m4a"
     --merge-output-format mp4
+    --force-overwrites
     --newline
     --progress-template "download:@@%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
     -o "$OUT_DIR/%(title)s.%(ext)s"
