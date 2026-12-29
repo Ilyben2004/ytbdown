@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Usage:
+#   ./ytbdown "<youtube-url>"                             -> download full video
+#   ./ytbdown "<youtube-url>" "10:00" "11:00"             -> download 10:00 to 11:00
+#   ./ytbdown "<youtube-url>" "start 10:00" "end 11:00"   -> same, labels ignored
+#   ./ytbdown "<youtube-url>" "10:00"                     -> download 10:00 to end
+# Prefers 1080p, falls back to best available quality.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT_DIR="$SCRIPT_DIR/vidoes"
+
+C_RESET='\033[0m'
+C_CYAN='\033[36m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_RED='\033[31m'
+C_DIM='\033[2m'
+
+info()  { printf "${C_CYAN}::${C_RESET} %s\n" "$*"; }
+warn()  { printf "${C_YELLOW}warning:${C_RESET} %s\n" "$*" >&2; }
+err()   { printf "${C_RED}error:${C_RESET} %s\n" "$*" >&2; }
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: $0 <youtube-url> [start_time] [end_time]" >&2
+    echo "  e.g. $0 \"https://youtube.com/watch?v=xyz\" \"10:00\" \"11:00\"" >&2
+    exit 1
+fi
+
+URL="$1"
+shift
+
+# Extract time tokens (MM:SS or HH:MM:SS) from remaining args.
+# Handles both "10:00" and "startminit 10:00" style arguments.
+TIMES=()
+for arg in "$@"; do
+    for token in $arg; do
+        if [[ "$token" =~ ^[0-9]+(:[0-9]{1,2}){1,2}$ ]]; then
+            TIMES+=("$token")
+        fi
+    done
+done
+
+# Convert a time string (SS, MM:SS or HH:MM:SS) to seconds.
+to_seconds() {
+    local h=0 m=0 s=0
+    IFS=: read -ra p <<< "$1"
+    case ${#p[@]} in
+        1) s=${p[0]} ;;
+        2) m=${p[0]}; s=${p[1]} ;;
+        3) h=${p[0]}; m=${p[1]}; s=${p[2]} ;;
+    esac
+    echo $(( 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
+
+SECTION_SECS=0   # 0 = unknown (no end time)
+if [[ ${#TIMES[@]} -gt 0 ]]; then
+    SECTION="${TIMES[0]}-${TIMES[1]:-inf}"
+    if [[ ${#TIMES[@]} -gt 1 ]]; then
+        SECTION_SECS=$(( $(to_seconds "${TIMES[1]}") - $(to_seconds "${TIMES[0]}") ))
+    fi
+fi
+
+BAR_WIDTH=34
+draw_bar() {
+    local pct=$1 extra=${2:-} i bar=""
+    (( pct > 100 )) && pct=100
+    local filled=$(( pct * BAR_WIDTH / 100 ))
+    for ((i = 0; i < BAR_WIDTH; i++)); do
+        if (( i < filled )); then bar+="█"; else bar+="░"; fi
+    done
+    printf "\r\033[K${C_CYAN}%s${C_RESET} ${C_GREEN}%3d%%${C_RESET} ${C_DIM}%s${C_RESET}" \
+        "$bar" "$pct" "$extra"
+}
+
+draw_indeterminate() {
+    local extra=${1:-} i bar=""
+    local pos=$(( SECONDS % (BAR_WIDTH - 4) ))
+    for ((i = 0; i < BAR_WIDTH; i++)); do
+        if (( i >= pos && i < pos + 5 )); then bar+="█"; else bar+="░"; fi
+    done
+    printf "\r\033[K${C_CYAN}%s${C_RESET} ${C_DIM}%s${C_RESET}" "$bar" "$extra"
+}
+
+end_bar() { printf "\r\033[K"; }
+
+# Parse hh:mm:ss.xx out of an ffmpeg stats line -> integer seconds.
+ffmpeg_time_to_seconds() {
+    local t=$1 h m s
+    IFS=: read -r h m s <<< "$t"
+    echo $(( 10#$h * 3600 + 10#$m * 60 + 10#${s%.*} ))
+}
+
+# Reads yt-dlp + ffmpeg combined output, renders a clean progress UI.
+render_progress() {
+    local line pct speed eta extra secs ftime
+    while IFS= read -r line; do
+        case "$line" in
+            @@*)
+                # progress-template line: @@pct|speed|eta
+                IFS='|' read -r pct speed eta <<< "${line#@@}"
+                pct=${pct//[[:space:]%]/}
+                if [[ "$pct" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+                    draw_bar "${pct%.*}" " ${speed// /}  ETA ${eta// /}"
+                fi
+                ;;
+            *"time="*)
+                # ffmpeg stats line for section downloads
+                if (( SECTION_SECS > 0 )) && [[ "$line" =~ time=([0-9:.]+) ]]; then
+                    ftime=$(ffmpeg_time_to_seconds "${BASH_REMATCH[1]}")
+                    draw_bar $(( ftime * 100 / SECTION_SECS )) " ${BASH_REMATCH[1]}"
+                fi
+                ;;
+            *"[Merger]"*)
+                end_bar; info "Merging video and audio..."
+                ;;
+            *ERROR*)
+                end_bar; err "${line#*ERROR: }"
+                ;;
+            *WARNING*)
+                end_bar; warn "${line#*WARNING: }"
+                ;;
+        esac
+    done
+    end_bar
+}
+
+ARGS=(
+    --js-runtimes deno
+    -f "bv*+ba/b"
+    -S "res:1080,ext:mp4:m4a"
+    --merge-output-format mp4
+    --newline
+    --progress-template "download:@@%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+    -o "$OUT_DIR/%(title)s.%(ext)s"
+)
+
+mkdir -p "$OUT_DIR"
+
+if [[ ${#TIMES[@]} -gt 0 ]]; then
+    ARGS+=(
+        --download-sections "*$SECTION"
+        --force-keyframes-at-cuts
+        --downloader-args "ffmpeg:-loglevel warning -stats"
+    )
+    info "Downloading section ${C_GREEN}$SECTION${C_RESET} at up to 1080p"
+else
+    info "Downloading full video at up to 1080p"
+fi
+
+info "Fetching video info..."
+if yt-dlp "${ARGS[@]}" "$URL" 2>&1 | tr '\r' '\n' | render_progress; then
+    printf "${C_GREEN}✔ Done.${C_RESET} Saved to ${C_CYAN}%s${C_RESET}\n" "$OUT_DIR"
+else
+    end_bar
+    err "Download failed."
+    exit 1
+fi
