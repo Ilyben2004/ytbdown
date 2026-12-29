@@ -128,6 +128,7 @@ render_progress() {
 
 ARGS=(
     --js-runtimes deno
+    --remote-components ejs:github
     -f "bv*+ba/b"
     -S "res:1080,ext:mp4:m4a"
     --merge-output-format mp4
